@@ -14,21 +14,57 @@ import {
   setReplaceButtonState,
   setButtonLoading
 } from "./ui";
-import { FetchedCookies, PlatformConfig } from "./types";
+import { FetchedCookies, PlatformConfig, SessionFingerprint } from "./types";
 
 // ── Module-level state ────────────────────────────────────────────────────────
 let currentFetched: FetchedCookies | null = null;
 let currentPlatform: PlatformConfig | null = null;
 
+/** Capture a stable browser identity from the profile that owns the cookies. */
+function captureSessionFingerprint(): SessionFingerprint {
+  type UserAgentDataLike = {
+    brands?: Array<{ brand: string; version: string }>;
+    platform?: string;
+    mobile?: boolean;
+  };
+  const uaData = (navigator as Navigator & { userAgentData?: UserAgentDataLike }).userAgentData;
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  return {
+    userAgent: navigator.userAgent,
+    userAgentData: {
+      brands: Array.isArray(uaData?.brands) ? uaData.brands.map(({ brand, version }) => ({ brand, version })) : [],
+      platform: uaData?.platform || navigator.platform || "",
+      mobile: uaData?.mobile === true,
+    },
+    timezone,
+    timezoneOffset: -new Date().getTimezoneOffset() / 60,
+    locale: navigator.language || "en-US",
+    viewport: {
+      width: window.screen.width || window.innerWidth,
+      height: window.screen.height || window.innerHeight,
+      deviceScaleFactor: window.devicePixelRatio || 1,
+    },
+  };
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function getActiveTabUrl(): Promise<string> {
-  return new Promise((resolve, reject) => {
+async function getActiveTabUrl(): Promise<string> {
+  // The popup has the "tabs" permission, so query directly. Going through the
+  // service worker failed whenever the worker was asleep/restarting
+  // ("Could not establish connection") and the popup showed "Not Supported".
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tabs[0]?.url) return tabs[0].url;
+  } catch {
+    /* fall through to the service-worker relay */
+  }
+  return new Promise((resolve) => {
     chrome.runtime.sendMessage(
       { type: "GET_ACTIVE_TAB_URL" },
       (response: { url?: string } | undefined) => {
         if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
+          resolve("");
           return;
         }
         resolve(response?.url ?? "");
@@ -167,11 +203,29 @@ function setupReplaceButton(): void {
     setReplaceButtonState(btn, "loading", REPLACE_DEFAULT_TEXT);
 
     try {
+      // Re-read cookies right before sending — LinkedIn rotates them, and the
+      // popup may have been open for a while (stale cookies = rejected session).
+      const passcode = currentFetched.passcode;
+      const fresh = await fetchPlatformCookies(currentPlatform);
+      fresh.passcode = passcode;
+      currentFetched = fresh;
+      renderTimestamp(fresh.fetchedAt);
+      renderCookieList(fresh, currentPlatform);
+      showMissingWarning(fresh.missingRequired);
+      updatePreview();
+
+      if (fresh.missingRequired.length > 0) {
+        setReplaceButtonState(btn, "error", REPLACE_DEFAULT_TEXT);
+        showStatus(`❌ Missing ${fresh.missingRequired.join(", ")} — log in to linkedin.com in this browser, then try again.`, "error");
+        return;
+      }
+
       const config = await getApiConfig();
       const result = await replaceCookiesInBackend(
-        currentFetched,
+        fresh,
         currentPlatform.mongoCollection,
-        config
+        config,
+        captureSessionFingerprint(),
       );
 
       if (result.success) {
@@ -258,9 +312,11 @@ function setupSettings(): void {
 
     const baseUrlInput = document.getElementById("input-baseUrl") as HTMLInputElement | null;
     const apiKeyInput  = document.getElementById("input-apiKey")  as HTMLInputElement | null;
+    const frontendOriginInput = document.getElementById("input-frontendOrigin") as HTMLInputElement | null;
 
     if (baseUrlInput) baseUrlInput.value = config.baseUrl;
     if (apiKeyInput)  apiKeyInput.value  = config.apiKey;
+    if (frontendOriginInput) frontendOriginInput.value = config.frontendOrigin ?? "";
 
     showView("view-settings");
   });
@@ -272,8 +328,10 @@ function setupSettings(): void {
       (document.getElementById("input-baseUrl") as HTMLInputElement | null)?.value.trim() ?? "";
     const apiKey =
       (document.getElementById("input-apiKey")  as HTMLInputElement | null)?.value.trim() ?? "";
+    const frontendOrigin =
+      (document.getElementById("input-frontendOrigin") as HTMLInputElement | null)?.value.trim() ?? "";
 
-    await saveApiConfig({ baseUrl, apiKey });
+    await saveApiConfig({ baseUrl, apiKey, frontendOrigin });
 
     if (currentPlatform && currentFetched) {
       showView("view-cookies");

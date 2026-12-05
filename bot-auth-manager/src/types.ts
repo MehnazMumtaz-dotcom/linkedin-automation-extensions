@@ -35,7 +35,22 @@ export interface FetchedCookies {
   passcode: string;                       // Default passcode e.g. "112233"
 }
 
+/** Browser characteristics captured from the Chrome profile that owns the session. */
+export interface SessionFingerprint {
+  userAgent: string;
+  userAgentData: {
+    brands: Array<{ brand: string; version: string }>;
+    platform: string;
+    mobile: boolean;
+  };
+  timezone: string;
+  timezoneOffset: number;
+  locale: string;
+  viewport: { width: number; height: number; deviceScaleFactor: number };
+}
+
 export interface ApiConfig {
   baseUrl: string; // backend REST URL
   apiKey: string;  // optional auth header
+  frontendOrigin?: string; // optional deployed origin allowed to call the relay
 }

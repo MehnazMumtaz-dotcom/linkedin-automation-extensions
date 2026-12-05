@@ -247,10 +247,11 @@ export function showStatus(
   el.className = `status-${type}`;
   el.classList.remove("hidden");
 
+  // Errors stay visible long enough to actually read the reason.
   statusTimer = setTimeout(() => {
     el.classList.add("hidden");
     statusTimer = null;
-  }, 3000);
+  }, type === "error" ? 15000 : 3000);
 }
 
 // ── Replace button state machine ──────────────────────────────────────────────
