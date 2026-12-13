@@ -96,6 +96,9 @@ async function getInboxViaRelay(): Promise<RelayResult<RelayInbox & { liAtHash: 
   if (!viewer.ok) return viewer;
   const inbox = await relayResult("inbox-get", "/voyager/api/voyagerMessagingGraphQL/graphql", () => getInbox(viewer.data.viewerUrn));
   if (!inbox.ok) return inbox;
+  for (const thread of inbox.data.threads ?? []) {
+    await audit("thread-get", "GET", "/voyager/api/voyagerMessagingGraphQL/graphql", thread, await liAtHash(), false);
+  }
   return { ...inbox, data: { ...inbox.data, liAtHash: await liAtHash() } };
 }
 
@@ -154,6 +157,9 @@ async function runRelayCron(trigger: "alarm" | "manual"): Promise<CronSummary> {
       await relayLog(`Inbox check failed: ${summary.error}`, "error");
       return summary;
     }
+
+    const unread = inbox.data.threads?.filter((thread) => !thread.ok) ?? [];
+    if (unread.length) await relayLog(`Could not load the earlier messages of ${unread.length} chat(s) (LinkedIn HTTP ${unread[0].status}) — only the latest one is used.`, "error");
 
     const planResponse = await backend("/api/cindy/relay/inbox", "POST", { ...inbox.data, trigger }, 180_000);
     const plan = await planResponse.json().catch(() => ({})) as { toSend?: PlannedReply[]; followUps?: PlannedFollowUp[]; summary?: { returnedUnread?: number }; error?: string };

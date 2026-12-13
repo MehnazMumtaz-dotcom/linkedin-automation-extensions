@@ -1,11 +1,14 @@
 export type RelayDiagnostic = "conversation" | "mailbox" | "tracking" | "csrf" | "message" | "page-context" | "unknown";
 export type RelayResult<T> = { ok: true; data: T; status: number } | { ok: false; reason: "auth" | "http" | "network"; status?: number; diagnostic?: RelayDiagnostic };
 
-export type RelayInbox = { viewerUrn: string; rawInbox: unknown };
+export type ThreadFetch = { ok: boolean; status: number };
+export type RelayInbox = { viewerUrn: string; rawInbox: unknown; threads?: ThreadFetch[] };
 
 const LINKEDIN = "https://www.linkedin.com";
 const AUTH_PATHS = ["/login", "/authwall", "/checkpoint", "/challenge", "/platform-change", "/uas/"];
 const INBOX_QUERY_ID = "messengerConversations.0d5e6781bbee71c3e51c8843c6519f48";
+const MESSAGES_QUERY_ID = "messengerMessages.5846eeb71c981f11e0134cb6626cc314";
+const MAX_THREADS = 5;
 
 let queue: Promise<unknown> = Promise.resolve();
 let lastRelayAt = 0;
@@ -299,6 +302,58 @@ export async function getViewer(): Promise<RelayResult<{ viewerUrn: string; acco
   });
 }
 
+/** LinkedIn changes these ids now and then; prefer the one the open tab itself used. */
+async function messagesQueryId(): Promise<string> {
+  try {
+    const tab = await linkedinTab();
+    const found = await chrome.scripting.executeScript({
+      target: { tabId: tab.id! },
+      world: "MAIN",
+      func: () => performance.getEntriesByType("resource")
+        .map((entry) => entry.name.match(/queryId=(messengerMessages\.[0-9a-f]+)/)?.[1] ?? "")
+        .filter(Boolean).pop() ?? "",
+    });
+    return (found[0]?.result as string) || MESSAGES_QUERY_ID;
+  } catch {
+    return MESSAGES_QUERY_ID;
+  }
+}
+
+/**
+ * LinkedIn's inbox holds only the newest message of each chat. For chats with
+ * several unread messages the chat itself is loaded and added to the inbox.
+ */
+async function addUnreadMessages(rawInbox: unknown): Promise<ThreadFetch[]> {
+  const root = rawInbox as any;
+  const elements = root?.data?.messengerConversationsBySyncToken?.elements ?? root?.messengerConversationsBySyncToken?.elements;
+  if (!Array.isArray(elements)) return [];
+  const chats = elements.filter((chat: any) => Number(chat?.unreadCount) > 1 && !chat?.contentMetadata?.conversationAdContent).slice(0, MAX_THREADS);
+  if (!chats.length) return [];
+  const queryId = await messagesQueryId();
+  const results: ThreadFetch[] = [];
+  for (const chat of chats) {
+    const urn = [chat.entityUrn, chat.conversationUrn, chat.sdkEntityUrn]
+      .find((value: unknown): value is string => typeof value === "string" && value.startsWith("urn:li:msg_conversation:"));
+    if (!urn) continue;
+    await delay(700 + Math.floor(Math.random() * 800));
+    const encoded = encodeURIComponent(urn).replace(/\(/g, "%28").replace(/\)/g, "%29");
+    const response = await executeInLinkedInTab({
+      url: `${LINKEDIN}/voyager/api/voyagerMessagingGraphQL/graphql?queryId=${queryId}&variables=(conversationUrn:${encoded})`,
+      method: "GET",
+      accept: "application/graphql",
+    });
+    const body = response.data as any;
+    const thread = body?.data?.messengerMessagesBySyncToken?.elements ?? body?.messengerMessagesBySyncToken?.elements;
+    const ok = response.ok && Array.isArray(thread);
+    results.push({ ok, status: response.status });
+    if (!ok) continue;
+    const have: any[] = chat.messages?.elements ?? [];
+    const known = new Set(have.map((message) => message?.entityUrn));
+    chat.messages = { ...chat.messages, elements: [...have, ...thread.filter((message: any) => !known.has(message?.entityUrn))] };
+  }
+  return results;
+}
+
 export async function getInbox(viewerUrn?: string): Promise<RelayResult<RelayInbox>> {
   if (!viewerUrn) {
     const viewer = await getViewer();
@@ -313,7 +368,9 @@ export async function getInbox(viewerUrn?: string): Promise<RelayResult<RelayInb
       accept: "application/graphql",
     });
     if (response.auth) return { ok: false, reason: "auth", status: response.status };
-    return response.ok ? { ok: true, data: { viewerUrn, rawInbox: response.data }, status: response.status } : { ok: false, reason: response.status ? "http" : "network", status: response.status, diagnostic: response.diagnostic };
+    if (!response.ok) return { ok: false, reason: response.status ? "http" : "network", status: response.status, diagnostic: response.diagnostic };
+    const threads = await addUnreadMessages(response.data);
+    return { ok: true, data: { viewerUrn, rawInbox: response.data, threads }, status: response.status };
   });
 }
 
