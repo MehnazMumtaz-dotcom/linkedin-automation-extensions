@@ -40,6 +40,12 @@ function waitForTab(tabId: number): Promise<void> {
     };
     chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.get(tabId, (tab) => {
+      if (chrome.runtime.lastError) {
+        clearTimeout(timeout);
+        chrome.tabs.onUpdated.removeListener(listener);
+        reject(new Error("LinkedIn tab was closed"));
+        return;
+      }
       if (tab?.status === "complete") {
         clearTimeout(timeout);
         chrome.tabs.onUpdated.removeListener(listener);
@@ -49,24 +55,101 @@ function waitForTab(tabId: number): Promise<void> {
   });
 }
 
+/**
+ * Picks the user's own LinkedIn tab to run requests in.
+ *  - Chrome's Memory Saver "discards" background tabs; scripts cannot run in a
+ *    discarded tab, so it is reloaded first instead of failing.
+ *  - A tab sitting on the login/checkpoint page cannot make API calls; it is
+ *    sent to /messaging/ (LinkedIn bounces it back to login if logged out).
+ *  - A background tab is opened only when no LinkedIn tab exists at all, and
+ *    it is then reused, so repeated cron runs never pile up tabs.
+ */
 async function linkedinTab(): Promise<chrome.tabs.Tab> {
-  const existing = await chromeTabsQuery({ url: [`${LINKEDIN}/*`] });
-  const reusable = existing.find((tab) => typeof tab.id === "number" && tab.status === "complete") ?? existing.find((tab) => typeof tab.id === "number");
-  if (reusable) return reusable;
+  const tabs = (await chromeTabsQuery({ url: [`${LINKEDIN}/*`] })).filter((tab) => typeof tab.id === "number");
+  const usable = tabs.filter((tab) => !tab.discarded && !isAuthUrl(tab.url ?? ""));
+  const ready = usable.find((tab) => tab.status === "complete") ?? usable[0];
+  if (ready) {
+    if (ready.status !== "complete") await waitForTab(ready.id!);
+    return ready;
+  }
+  const existing = tabs[0];
+  if (existing && typeof existing.id === "number") {
+    if (existing.discarded) await chrome.tabs.reload(existing.id);
+    else await chrome.tabs.update(existing.id, { url: `${LINKEDIN}/messaging/` });
+    await delay(500);
+    await waitForTab(existing.id);
+    return existing;
+  }
+  // The tab we opened earlier may now show Chrome's error page (offline) and
+  // so no longer match linkedin.com — reuse it instead of opening a new tab on
+  // every cron run. Kept in session storage: tab ids are reused after a
+  // browser restart and must never point at an unrelated tab.
+  const own = await rememberedRelayTab();
+  if (own && typeof own.id === "number") {
+    await chrome.tabs.update(own.id, { url: `${LINKEDIN}/messaging/` });
+    await delay(500);
+    await waitForTab(own.id);
+    return own;
+  }
   const created = await chrome.tabs.create({ url: `${LINKEDIN}/messaging/`, active: false });
   if (typeof created.id !== "number") throw new Error("Could not create LinkedIn relay tab");
+  await chrome.storage.session.set({ [RELAY_TAB_KEY]: created.id });
   await waitForTab(created.id);
   return created;
+}
+
+const RELAY_TAB_KEY = "cindyRelayTabId";
+
+async function rememberedRelayTab(): Promise<chrome.tabs.Tab | null> {
+  const stored = await chrome.storage.session.get(RELAY_TAB_KEY);
+  const id = stored[RELAY_TAB_KEY];
+  if (typeof id !== "number") return null;
+  try {
+    return await chrome.tabs.get(id);
+  } catch {
+    return null; // the user closed it
+  }
+}
+
+/** Number of LinkedIn tabs open in this Chrome profile (no LinkedIn request). */
+export async function linkedinTabCount(): Promise<number> {
+  return (await chromeTabsQuery({ url: [`${LINKEDIN}/*`] })).length;
 }
 
 type PageRequest = { url: string; method: "GET" | "POST"; body?: string; accept?: string };
 type PageResponse = { ok: boolean; status: number; auth: boolean; data?: unknown; diagnostic?: RelayDiagnostic };
 
+/**
+ * Runs the request inside the LinkedIn tab. A GET is retried once when the tab
+ * disappears or navigates mid-request. A POST (sending a message) is never
+ * retried once the script was injected: LinkedIn may already have delivered
+ * it, and a retry would send the reply twice.
+ */
 async function executeInLinkedInTab(request: PageRequest): Promise<PageResponse> {
-  const tab = await linkedinTab();
-  if (typeof tab.id !== "number") throw new Error("LinkedIn relay tab is unavailable");
+  const attempts = request.method === "GET" ? 2 : 1;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    let tab: chrome.tabs.Tab;
+    try {
+      tab = await linkedinTab();
+    } catch (error) {
+      console.warn("[cindy-relay] LinkedIn tab unavailable", error instanceof Error ? error.message : error);
+      if (attempt < attempts) { await delay(1_500); continue; }
+      return { ok: false, status: 0, auth: false, diagnostic: "page-context" };
+    }
+    try {
+      const result = await runInTab(tab.id!, request);
+      if (result) return result;
+    } catch (error) {
+      console.warn("[cindy-relay] Script injection failed", error instanceof Error ? error.message : error);
+    }
+    if (attempt < attempts) await delay(1_500);
+  }
+  return { ok: false, status: 0, auth: false, diagnostic: "page-context" };
+}
+
+async function runInTab(tabId: number, request: PageRequest): Promise<PageResponse | undefined> {
   const injected = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
+    target: { tabId },
     world: "MAIN",
     func: async (input: PageRequest): Promise<PageResponse> => {
       const authPaths = ["/login", "/authwall", "/checkpoint", "/challenge", "/platform-change", "/uas/"];
@@ -146,7 +229,7 @@ async function executeInLinkedInTab(request: PageRequest): Promise<PageResponse>
     },
     args: [request],
   });
-  return injected[0]?.result ?? { ok: false, status: 0, auth: false };
+  return injected[0]?.result as PageResponse | undefined;
 }
 
 function normalizeProfileUrn(value: unknown): string | null {
@@ -178,12 +261,41 @@ function profileUrn(payload: unknown): string | null {
   return find(payload);
 }
 
-export async function getViewer(): Promise<RelayResult<{ viewerUrn: string }>> {
+export type ViewerAccount = { name: string; headline: string; publicIdentifier: string; pictureUrl: string };
+
+/** Name/headline/photo of the logged-in member, read from the same /voyager/api/me answer. */
+export function viewerAccount(payload: unknown): ViewerAccount | null {
+  const seen = new Set<unknown>();
+  const find = (value: unknown, depth: number): Record<string, any> | null => {
+    if (!value || typeof value !== "object" || depth > 6 || seen.has(value)) return null;
+    seen.add(value);
+    const rec = value as Record<string, any>;
+    if (typeof rec.firstName === "string" && typeof rec.publicIdentifier === "string") return rec;
+    for (const child of Object.values(rec)) {
+      const hit = find(child, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const mini = find(payload, 0);
+  if (!mini) return null;
+  const vector = mini.picture?.["com.linkedin.common.VectorImage"] ?? mini.picture ?? mini.profilePicture?.displayImageReference?.vectorImage;
+  const artifacts = Array.isArray(vector?.artifacts) ? [...vector.artifacts].sort((a: any, b: any) => (a?.width ?? 0) - (b?.width ?? 0)) : [];
+  const pick = artifacts.find((a: any) => (a?.width ?? 0) >= 200) ?? artifacts[artifacts.length - 1];
+  return {
+    name: [mini.firstName, mini.lastName].filter((x: unknown) => typeof x === "string" && x).join(" "),
+    headline: typeof mini.occupation === "string" ? mini.occupation : typeof mini.headline === "string" ? mini.headline : "",
+    publicIdentifier: mini.publicIdentifier,
+    pictureUrl: vector?.rootUrl && pick?.fileIdentifyingUrlPathSegment ? `${vector.rootUrl}${pick.fileIdentifyingUrlPathSegment}` : "",
+  };
+}
+
+export async function getViewer(): Promise<RelayResult<{ viewerUrn: string; account: ViewerAccount | null }>> {
   return serial(async () => {
     const response = await executeInLinkedInTab({ url: `${LINKEDIN}/voyager/api/me`, method: "GET" });
     if (response.auth) return { ok: false, reason: "auth", status: response.status };
     const viewerUrn = profileUrn(response.data);
-    return response.ok && viewerUrn ? { ok: true, data: { viewerUrn }, status: response.status } : { ok: false, reason: response.status ? "http" : "network", status: response.status, diagnostic: response.diagnostic };
+    return response.ok && viewerUrn ? { ok: true, data: { viewerUrn, account: viewerAccount(response.data) }, status: response.status } : { ok: false, reason: response.status ? "http" : "network", status: response.status, diagnostic: response.diagnostic };
   });
 }
 
@@ -205,18 +317,35 @@ export async function getInbox(viewerUrn?: string): Promise<RelayResult<RelayInb
   });
 }
 
+/**
+ * `target` is normally a conversation URN (msg_conversation or the older
+ * messagingThread form). Older follow-up records stored the prospect's
+ * profile URN instead; those are sent with hostRecipientUrns, which LinkedIn
+ * routes into the existing 1:1 conversation with that person.
+ */
+export function buildSendBody(viewerUrn: string, target: string, text: string): string {
+  const toProfile = target.startsWith("urn:li:fsd_profile:");
+  const fullConversationUrn = target.startsWith("urn:li:msg_conversation:")
+    ? target
+    : `urn:li:msg_conversation:(${viewerUrn},${target.replace("urn:li:messagingThread:", "")})`;
+  return JSON.stringify({
+    message: {
+      body: { attributes: [], text },
+      renderContentUnions: [],
+      ...(toProfile ? {} : { conversationUrn: fullConversationUrn }),
+      originToken: crypto.randomUUID(),
+    },
+    mailboxUrn: viewerUrn,
+    // LinkedIn expects this as a 16-byte Latin-1 string, not Base64 text.
+    trackingId: String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))),
+    dedupeByClientGeneratedToken: false,
+    ...(toProfile ? { hostRecipientUrns: [target] } : {}),
+  });
+}
+
 export async function sendMessage(viewerUrn: string, conversationUrn: string, text: string): Promise<RelayResult<null>> {
   return serial(async () => {
-    const fullConversationUrn = conversationUrn.startsWith("urn:li:msg_conversation:")
-      ? conversationUrn
-      : `urn:li:msg_conversation:(${viewerUrn},${conversationUrn.replace("urn:li:messagingThread:", "")})`;
-    const body = JSON.stringify({
-      message: { body: { attributes: [], text }, renderContentUnions: [], conversationUrn: fullConversationUrn, originToken: crypto.randomUUID() },
-      mailboxUrn: viewerUrn,
-      // LinkedIn expects this as a 16-byte Latin-1 string, not Base64 text.
-      trackingId: String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))),
-      dedupeByClientGeneratedToken: false,
-    });
+    const body = buildSendBody(viewerUrn, conversationUrn, text);
     const response = await executeInLinkedInTab({
       url: `${LINKEDIN}/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage`,
       method: "POST",

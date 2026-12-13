@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn Session Manager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Sync your LinkedIn session to the LinkedIn Automation Suite backend",
   "permissions": [
     "cookies",
@@ -17,8 +17,7 @@
   "externally_connectable": {
     "matches": [
       "http://localhost:3000/*",
-      "http://127.0.0.1:3000/*",
-      "https://*/*"
+      "http://127.0.0.1:3000/*"
     ]
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxGw+p9gosz0bpyYiOO4txE5GE04H5jb+WCQBKXlUpZTmeVaBJIuLVdhGDD8V63VvRyFhtu+qp9ohqu1fcUxgIhUyz4tdvw5PhD6vtjGVpuJCysp5HON4N+uOyODE3RgSS69HgfNjMEXeigoUIPKRdz7g7Q2hGhXfJwq6MOtvvWJLTNG7/w7iZrIe2QEPxe8tjBiWh8WqZALhEZg4wsFYgsO4CWejDAKiIw++Z6SIg5bR1vcdvQuVK2bINnaIqJ26kmeWz670AIL6zypY9cnGZ1ybNlwHRDXP1MdJzy6s9kl6Pr/K0kudKslXAfWZo7qSi58DgyWLc8aCzGv1cFpKFwIDAQAB",
