@@ -138,6 +138,40 @@ function ensureAlarm(): void {
   });
 }
 
+// ── Delivery confirmations ───────────────────────────────────────────────────
+// A message LinkedIn accepted must reach the backend's records, or it looks
+// unsent and goes out again. Each confirmation is kept until the backend takes
+// it (it may be restarting); both endpoints ignore a repeat.
+const UNCONFIRMED_KEY = "cindyUnconfirmedSends";
+type Confirmation = { path: string; body: unknown };
+
+async function unconfirmed(): Promise<Confirmation[]> {
+  const values = await storageGet([UNCONFIRMED_KEY]);
+  return Array.isArray(values[UNCONFIRMED_KEY]) ? values[UNCONFIRMED_KEY] as Confirmation[] : [];
+}
+
+/** True once nothing is left to report. */
+async function flushConfirmations(): Promise<boolean> {
+  let queue = await unconfirmed();
+  while (queue.length) {
+    try {
+      const response = await backend(queue[0].path, "POST", queue[0].body);
+      // 400/404: the record is gone or unusable, so retrying cannot help.
+      if (!response.ok && response.status !== 400 && response.status !== 404) return false;
+    } catch {
+      return false;
+    }
+    queue = queue.slice(1);
+    await storageSet({ [UNCONFIRMED_KEY]: queue });
+  }
+  return true;
+}
+
+async function confirmSent(path: string, body: unknown): Promise<void> {
+  await storageSet({ [UNCONFIRMED_KEY]: [...await unconfirmed(), { path, body }] });
+  for (let attempt = 1; attempt <= 3 && !(await flushConfirmations()); attempt += 1) await sleep(3_000);
+}
+
 async function runRelayCron(trigger: "alarm" | "manual"): Promise<CronSummary> {
   const summary: CronSummary = { trigger, repliesSent: 0, repliesFailed: 0, followUpsSent: 0, followUpsFailed: 0 };
   if (cronRunInProgress) return { ...summary, skipped: "busy" };
@@ -150,6 +184,12 @@ async function runRelayCron(trigger: "alarm" | "manual"): Promise<CronSummary> {
     intervalMs = Math.max(MIN_CRON_INTERVAL_MS, (Number(cron.intervalSeconds) || 0) * 1000);
     if (cron.engine && cron.engine !== "extension") return { ...summary, skipped: "python-engine" };
     if (trigger === "alarm" && !cron.relayCronEnabled) return { ...summary, skipped: "cron-off" };
+
+    if (!(await flushConfirmations())) {
+      summary.error = "an earlier message could not be saved yet; nothing was sent, to avoid sending it twice";
+      await relayLog(`Cron run postponed: ${summary.error}.`, "error");
+      return summary;
+    }
 
     const inbox = await getInboxViaRelay();
     if (!inbox.ok) {
@@ -182,7 +222,7 @@ async function runRelayCron(trigger: "alarm" | "manual"): Promise<CronSummary> {
         continue;
       }
       summary.repliesSent += 1;
-      await backend("/api/cindy/relay/sent", "POST", item).catch(() => undefined);
+      await confirmSent("/api/cindy/relay/sent", item);
     }
 
     for (const followUp of plan.followUps ?? []) {
@@ -196,7 +236,7 @@ async function runRelayCron(trigger: "alarm" | "manual"): Promise<CronSummary> {
         continue;
       }
       summary.followUpsSent += 1;
-      await backend("/api/cindy/relay/followup-sent", "POST", { recordId: followUp.recordId, followUpNumber: followUp.followUpNumber }).catch(() => undefined);
+      await confirmSent("/api/cindy/relay/followup-sent", { recordId: followUp.recordId, followUpNumber: followUp.followUpNumber });
     }
     return summary;
   } catch (error) {
